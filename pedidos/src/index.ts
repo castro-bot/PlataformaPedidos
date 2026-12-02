@@ -2,14 +2,25 @@ import express, { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import path from "node:path";
+import * as grpc from "@grpc/grpc-js";
 import { contarPrimos } from "./calculo";
 import { medirLatencia, resumenMetricas } from "./metricas";
 import { contarPrimosEnPool, estadoPool } from "./pool";
+import { reservar } from "./grpc-cliente";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const INVENTARIO_URL = process.env.INVENTARIO_URL ?? "http://localhost:3001";
 const TIMEOUT_MS = Number(process.env.TIMEOUT_MS ?? 2000);
 const REPORTE_N = Number(process.env.REPORTE_N ?? 8_000_000);
+
+// Traducción de los códigos de estado de gRPC a códigos HTTP.
+const HTTP_DE: Record<number, number> = {
+    [grpc.status.INVALID_ARGUMENT]: 400,
+    [grpc.status.NOT_FOUND]: 404,
+    [grpc.status.FAILED_PRECONDITION]: 409,
+    [grpc.status.DEADLINE_EXCEEDED]: 504,
+    [grpc.status.UNAVAILABLE]: 503,
+};
 
 interface Pedidos {
     id: string;
@@ -61,40 +72,17 @@ app.get("/health/ready", async (_req: Request, res: Response) => {
 
 app.post("/pedidos", async (req: Request, res: Response) => {
     const { sku, cantidad } = req.body ?? {};
-    if (typeof sku !== "string" || !Number.isInteger(cantidad) || cantidad <= 0) {
+    // Solo validamos tipos: la regla de negocio (cantidad > 0) la valida Inventario
+    // por gRPC y la traducimos a 400 INVALID_ARGUMENT.
+    if (typeof sku !== "string" || !Number.isInteger(cantidad)) {
         res.status(400).json({ error: "sku y cantidad no son los tipos correctos" });
         return;
     }
 
     const inicio = performance.now();
     try {
-        const r = await fetch(
-            INVENTARIO_URL + "/stock/" + encodeURIComponent(sku) + "/reservar",
-            {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ cantidad }),
-                signal: AbortSignal.timeout(TIMEOUT_MS),
-            }
-        );
+        await reservar({ sku, cantidad }, TIMEOUT_MS);
 
-        if (r.status === 404) {
-            res.status(404).json({ error: "Sku no encontrado" + sku });
-            return;
-        }
-
-        if (r.status === 409) {
-            const detalle = await r.json();
-            res.status(409).json(detalle);
-            return;
-        }
-
-        if (!r.ok) {
-            res.status(502).json({ error: "respuesta inesperada de inventario", status: r.status });
-            return;
-        }
-
-        await r.json(); // reserva ok
         const pedido: Pedidos = {
             id: randomUUID(),
             sku,
@@ -105,13 +93,24 @@ app.post("/pedidos", async (req: Request, res: Response) => {
         res.status(201).json(pedido);
     } catch (error) {
         const duracionMs = Math.round(performance.now() - inicio);
-        const e = error as Error & { cause?: { code?: string } };
-        const motivo =
-            e.name === "TimeoutError"
-                ? "inventario no respondio en " + TIMEOUT_MS + " ms"
-                : "No se pudo conectar con inventario " + (e.cause?.code ?? e.message);
-        console.error("pedidos " + motivo);
-        res.status(503).json({ error: "inventario no disponible", motivo, duracionMs });
+        const e = error as grpc.ServiceError;
+        const http = HTTP_DE[e.code];
+
+        if (http !== undefined) {
+            res.status(http).json({
+                error: e.details ?? e.message,
+                codigo: grpc.status[e.code],
+                duracionMs,
+            });
+            return;
+        }
+
+        console.error("pedidos: respuesta inesperada de inventario " + e.message);
+        res.status(502).json({
+            error: "respuesta inesperada de inventario",
+            codigo: grpc.status[e.code],
+            duracionMs,
+        });
     }
 });
 
